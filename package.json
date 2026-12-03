@@ -1,0 +1,25 @@
+{
+  "name": "retail-pos",
+  "private": true,
+  "version": "1.0.0",
+  "description": "White-label, offline-first supermarket POS for one shop with one or more branches",
+  "packageManager": "pnpm@10.28.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "pnpm --filter @pos/shared build && pnpm --filter @pos/web build && pnpm --filter @pos/server build",
+    "build:shared": "pnpm --filter @pos/shared run build",
+    "dev:server": "pnpm --filter @pos/server run dev",
+    "dev:web": "pnpm --filter @pos/web run dev",
+    "dev:terminal": "pnpm --filter @pos/terminal run dev",
+    "db:migrate": "pnpm --filter @pos/server run db:migrate",
+    "db:seed": "pnpm --filter @pos/server run db:seed",
+    "test": "pnpm --filter @pos/shared test",
+    "typecheck": "pnpm -r typecheck",
+    "build:terminal": "pnpm --filter @pos/terminal build",
+    "dist:terminal:win": "pnpm --filter @pos/terminal dist:win",
+    "test:e2e": "node apps/server/test/e2e.mjs",
+    "test:sync": "node apps/server/test/sync-test.mjs"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "settings": {
+    "brand": {
+      "shopName": "Lanka Fresh Supermarket",
+      "legalName": "Lanka Fresh (Pvt) Ltd",
+      "primaryColor": "#0f766e",
+      "phone": "011 234 5678",
+      "email": "info@lankafresh.lk",
+      "taxId": "123456789-7000",
+      "addressLines": ["No. 25, Galle Road", "Colombo 03"]
+    },
+    "locale": { "currency": "LKR", "currencySymbol": "Rs", "locale": "en-LK", "timezone": "Asia/Colombo" },
+    "tax": { "pricesIncludeTax": true, "defaultRate": 18, "label": "VAT" },
+    "sales": {
+      "allowNegativeStock": true,
+      "cashRounding": 0,
+      "maxCashierDiscountPercent": 5,
+      "refundApprovalLimit": 2000,
+      "returnWindowDays": 14
+    },
+    "receipt": {
+      "paperWidth": 80,
+      "headerLines": [],
+      "footerLines": ["Thank you, come again!", "Exchange within 14 days with this bill."]
+    },
+    "loyalty": { "enabled": true, "amountPerPoint": 100, "pointValue": 1, "minRedeemPoints": 100 },
+    "scale": { "enabled": true, "prefixes": ["20", "21", "22"], "itemCodeLength": 5, "valueLength": 5, "valueType": "WEIGHT", "valueDecimals": 3 },
+    "shifts": { "requireOpenShift": true, "blindClose": true, "defaultOpeningFloat": 5000 }
+  },
+  "branches": [
+    { "code": "CMB", "name": "Colombo", "address": "No. 25, Galle Road, Colombo 03", "phone": "011 234 5678" },
+    { "code": "KDY", "name": "Kandy", "address": "No. 10, Peradeniya Road, Kandy", "phone": "081 222 3344" }
+  ],
+  "taxRates": [
+    { "name": "VAT 18%", "rate": 18, "isDefault": true },
+    { "name": "VAT exempt", "rate": 0 }
+  ],
+  "terminals": [
+    { "branch": "CMB", "code": "T1", "name": "Till 1" },
+    { "branch": "CMB", "code": "T2", "name": "Till 2" },
+    { "branch": "KDY", "code": "T1", "name": "Till 1" }
+  ],
+  "owner": { "username": "owner", "fullName": "Shop Owner", "password": "ChangeMe123!", "pin": "9999" },
+  "categories": [
+    { "name": "Rice & Grains", "showOnPos": false },
+    { "name": "Vegetables", "showOnPos": true, "color": "#16a34a" },
+    { "name": "Fruits", "showOnPos": true, "color": "#ea580c" },
+    { "name": "Dairy", "showOnPos": false },
+    { "name": "Bakery", "showOnPos": true, "color": "#a16207" },
+    { "name": "Beverages", "showOnPos": false },
+    { "name": "Household", "showOnPos": false }
+  ],
+  "expenseCategories": ["Electricity", "Water", "Rent", "Salaries", "Transport", "Repairs", "Cleaning", "Other"]
+}

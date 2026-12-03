@@ -1,0 +1,28 @@
+{
+  "name": "@pos/terminal",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Desktop till app: runs the POS screen with silent printing, cash drawer and customer display",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-web.mjs",
+    "dev": "pnpm run build && electron .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dist:win": "pnpm run build && electron-builder --win nsis --x64",
+    "dist:linux": "pnpm run build && electron-builder --linux AppImage"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.6.3"
+  },
+  "build": {
+    "appId": "lk.pos.terminal",
+    "productName": "POS Till",
+    "files": ["dist/**", "web/**", "package.json"],
+    "directories": { "output": "release" },
+    "win": { "target": "nsis" },
+    "nsis": { "oneClick": false, "perMachine": true, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true }
+  }
+}

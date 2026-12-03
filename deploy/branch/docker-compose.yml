@@ -1,0 +1,33 @@
+# Server inside one branch, on the shop LAN. Tills connect to http://<this PC>:4000
+#   cp .env.example .env   then   docker compose up -d --build
+services:
+  db:
+    image: postgres:16
+    restart: always
+    environment: { POSTGRES_DB: pos, POSTGRES_USER: pos, POSTGRES_PASSWORD: "${DB_PASSWORD:?set DB_PASSWORD}" }
+    volumes: [dbdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U pos"], interval: 5s, retries: 10 }
+
+  server:
+    build: { context: ../.., dockerfile: Dockerfile }
+    restart: always
+    depends_on: { db: { condition: service_healthy } }
+    ports: ["4000:4000"]
+    environment:
+      SERVER_MODE: branch
+      BRANCH_CODE: ${BRANCH_CODE:?set BRANCH_CODE}
+      HQ_URL: ${HQ_URL:-}
+      SYNC_KEY: ${SYNC_KEY:-}
+      DATABASE_URL: postgresql://pos:${DB_PASSWORD}@db:5432/pos
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+    volumes: [../../config:/app/config:ro]
+
+  backup:
+    image: postgres:16
+    restart: always
+    depends_on: [db]
+    environment: { PGPASSWORD: "${DB_PASSWORD}" }
+    volumes: [../../backups:/backups]
+    entrypoint: ["bash", "-c", "while true; do pg_dump -h db -U pos -Fc pos > /backups/pos-$$(date +%F).dump; find /backups -name 'pos-*.dump' -mtime +14 -delete; sleep 86400; done"]
+
+volumes: { dbdata: {} }

@@ -1,0 +1,44 @@
+# Head office / cloud server.
+#   cp .env.example .env   (set passwords and JWT_SECRET)
+#   docker compose up -d --build
+# Put it behind HTTPS (Caddy below gets a free certificate for DOMAIN).
+services:
+  db:
+    image: postgres:16
+    restart: always
+    environment:
+      POSTGRES_DB: pos
+      POSTGRES_USER: pos
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    volumes: [dbdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U pos"], interval: 5s, retries: 10 }
+
+  server:
+    build: { context: ../.., dockerfile: Dockerfile }
+    restart: always
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      SERVER_MODE: central
+      DATABASE_URL: postgresql://pos:${DB_PASSWORD}@db:5432/pos
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET (32+ random characters)}
+      OWNER_PASSWORD: ${OWNER_PASSWORD:-}
+    volumes: [../../config:/app/config:ro]
+
+  caddy:
+    image: caddy:2
+    restart: always
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN} --to server:4000
+    volumes: [caddydata:/data]
+    depends_on: [server]
+
+  backup:
+    image: postgres:16
+    restart: always
+    depends_on: [db]
+    environment: { PGPASSWORD: "${DB_PASSWORD}" }
+    volumes: [../../backups:/backups]
+    # Nightly compressed dump, keeps 30 days.
+    entrypoint: ["bash", "-c", "while true; do pg_dump -h db -U pos -Fc pos > /backups/pos-$$(date +%F).dump; find /backups -name 'pos-*.dump' -mtime +30 -delete; sleep 86400; done"]
+
+volumes: { dbdata: {}, caddydata: {} }
