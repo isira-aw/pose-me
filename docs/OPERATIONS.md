@@ -64,7 +64,7 @@ The till lets you sell items that show zero stock (Settings can block this), bec
 
 ## Backups and restore
 
-Docker set-ups dump the database every night to `backups/`; the Windows installer to `C:\POS-Backups`. Copy backups off the machine: a cloud drive folder or a USB drive taken home weekly.
+The Windows branch installer dumps the database every night to `C:\POS-Backups` (14 days kept). The single `.exe` install has no automatic backup yet. Copy backups off the machine: a cloud drive folder or a USB drive taken home weekly.
 
 Restore:
 

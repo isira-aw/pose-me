@@ -63,6 +63,7 @@ interface CachedUser {
 @Injectable()
 export class AuthGuard implements CanActivate {
   private cache = new Map<string, CachedUser>();
+  private terminals = new Map<string, { at: number; active: boolean }>();
 
   constructor(
     private reflector: Reflector,
@@ -73,6 +74,16 @@ export class AuthGuard implements CanActivate {
   invalidate(userId?: string) {
     if (userId) this.cache.delete(userId);
     else this.cache.clear();
+  }
+
+  /** A till switched off in the back office loses its access within seconds. */
+  private async terminalActive(id: string) {
+    const hit = this.terminals.get(id);
+    if (hit && Date.now() - hit.at < 15_000) return hit.active;
+    const t = await this.dbs.db.query.terminal.findFirst({ where: eq(schema.terminal.id, id), columns: { isActive: true } });
+    const active = !!t?.isActive;
+    this.terminals.set(id, { at: Date.now(), active });
+    return active;
   }
 
   private async loadUser(id: string) {
@@ -104,7 +115,7 @@ export class AuthGuard implements CanActivate {
     if (typeof tt === 'string' && tt) {
       try {
         const p = await this.jwt.verifyAsync<TerminalTokenPayload>(tt);
-        if (p.typ === 'terminal') {
+        if (p.typ === 'terminal' && (await this.terminalActive(p.terminalId))) {
           terminalId = p.terminalId;
           terminalBranchId = p.branchId;
         }

@@ -32,6 +32,28 @@ A shop picks per branch:
 | Tills straight to HQ | Small branch, good internet | Yes, for a while: sales queue on the till and send later |
 | Branch server, no HQ | Single shop, no head office | Yes, fully |
 
+## Roles
+
+| Module | Owner | Branch manager | Cashier | Inventory manager | Accountant | Developer |
+|---|---|---|---|---|---|---|
+| Dashboard | Full | Full | Limited | Full | Full | Full |
+| Sales & billing | Full | Full | Full, with approvals | No | View | Full |
+| Products & categories | Full | Full | View | Full | View | Full |
+| Inventory | Full | Full | No | Full | View | Full |
+| Purchasing & suppliers | Full | Full | No | Full | View | Full |
+| Customers & loyalty | Full | Full | View and add | No | View | Full |
+| Barcode & label printing | Full | Full | View and print | Full | No | Full |
+| Returns & refunds | Full | Full | View and create, with approval | No | View | Full |
+| Promotions & discounts | Full | Full | Apply | No | View | Full |
+| Employees | Full | Full | No | No | No | Full |
+| Expenses & cash | Full | Full | Shifts and pay in/out, with approval | No | Full | Full |
+| Reports | Full | Full | Own shift | Stock | Financial | Full |
+| Branch management | Full | Own branch | No | No | No | Full |
+| System & hardware | Full | View and devices | No | View and devices | No | Full |
+| Sync monitoring | Full | Full | No | No | No | Full |
+
+Owners, accountants and developers see all branches; everyone else sees only their own. A cashier needs a manager PIN to void a bill, change a price, approve a return, pay cash in or out, sell on credit, or give a discount over the limit. Single permissions can be added or removed per person. The rules are in `packages/shared/src/permissions.ts` and are enforced by the server.
+
 ## Repository
 
 | Folder | What it is |
@@ -41,7 +63,7 @@ A shop picks per branch:
 | `apps/terminal` | Desktop till app (Electron): silent printing, USB printers, cash drawer, customer display. |
 | `packages/shared` | Code used by both sides: pricing engine, permissions, receipt and label printing, barcodes. |
 | `config/shop.config.json` | The white-label file: shop name, branches, tax, tills, first owner login. |
-| `deploy/` | Docker Compose for HQ and branch, Windows installer script for a branch PC. |
+| `deploy/` | Windows installer script and backup for a branch PC. |
 | `docs/` | Set-up, hardware, daily operation and design notes. |
 
 ## Quick start (development)

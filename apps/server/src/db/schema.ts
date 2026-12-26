@@ -644,12 +644,23 @@ export const documentSequence = pgTable('document_sequence', {
   next: integer().notNull().default(1),
 });
 
+export interface SyncRetry {
+  /** Local row ids HQ rejected, per table. */
+  push?: Record<string, string[]>;
+  /** Rows from HQ this branch could not apply, per table. */
+  pull?: Record<string, Record<string, unknown>[]>;
+  /** When they were last tried again. */
+  at?: string;
+}
+
 export const syncState = pgTable('sync_state', {
   id: text().primaryKey(),
   /** Highest remote row_version already pulled, per table. */
   pullCursors: jsonb().$type<Record<string, number>>().notNull().default({}),
   /** Highest local row_version already pushed, per table. */
   pushCursors: jsonb().$type<Record<string, number>>().notNull().default({}),
+  /** Rows the other side did not accept, kept to be sent or applied again. */
+  retry: jsonb().$type<SyncRetry>().notNull().default({}),
   lastPullAt: ts(),
   lastPushAt: ts(),
   lastError: text(),

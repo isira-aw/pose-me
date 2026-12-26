@@ -1,11 +1,12 @@
 import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { eq, sql } from 'drizzle-orm';
-import { DEFAULT_SETTINGS, mergeSettings, Permission, ShopSettings, SUPERVISOR_ACTIONS } from '@pos/shared';
+import { cloudAllowed, DEFAULT_SETTINGS, isLicence, Licence, mergeSettings, Permission, replaceRefusal, ShopSettings, SUPERVISOR_ACTIONS, UNLICENSED_NAME } from '@pos/shared';
 import { config, syncConfigured } from '../config';
 import { DbOrTx, DbService, schema } from '../db/client';
 import { OverrideTokenPayload, RequestUser } from './auth';
 import { BusinessError } from './errors';
+import { licensingOn, readSigned } from './licence';
 
 /** Gap-free running numbers for documents (bills, GRNs, shifts...). */
 @Injectable()
@@ -58,6 +59,12 @@ export class SettingsService {
     if (this.cache && Date.now() - this.cache.at < 10_000) return this.cache.value;
     const row = await this.dbs.db.query.setting.findFirst({ where: eq(schema.setting.key, 'shop') });
     const value = mergeSettings(DEFAULT_SETTINGS, row?.value ?? {});
+    if (licensingOn()) {
+      // Offline, the name on every screen and bill comes from the signed licence.
+      const l = await this.licence();
+      if (!l) value.brand = { ...value.brand, shopName: UNLICENSED_NAME };
+      else if (l.edition === 'offline') value.brand = { ...value.brand, shopName: l.shopName };
+    }
     this.cache = { at: Date.now(), value };
     return value;
   }
@@ -75,6 +82,38 @@ export class SettingsService {
 
   invalidate() {
     this.cache = null;
+  }
+
+  /** The installed licence, only if its signature is good. */
+  async licence(): Promise<Licence | null> {
+    const row = await this.dbs.db.query.setting.findFirst({ where: eq(schema.setting.key, 'licence') });
+    const code = (row?.value as { code?: string } | undefined)?.code;
+    const l = code ? readSigned<Licence>(code) : null;
+    return isLicence(l) ? l : null;
+  }
+
+  /** Now, but never earlier than the newest record: a PC clock set back does not revive a licence. */
+  async now(): Promise<Date> {
+    const r = await this.dbs.db.execute<{ t: string | null }>(sql`SELECT max(created_at) AS t FROM audit_log`);
+    return new Date(Math.max(Date.now(), r.rows[0]?.t ? new Date(r.rows[0].t).getTime() : 0));
+  }
+
+  async cloudAllowed(): Promise<boolean> {
+    return !licensingOn() || cloudAllowed(await this.licence(), await this.now());
+  }
+
+  async installLicence(code: string): Promise<Licence> {
+    const l = readSigned<Licence>(code);
+    if (!isLicence(l)) throw new BusinessError('This licence code is not valid.');
+    const refusal = replaceRefusal(await this.licence(), l);
+    if (refusal) throw new BusinessError(refusal);
+    const value = { code: code.replace(/\s+/g, '') };
+    await this.dbs.db
+      .insert(schema.setting)
+      .values({ key: 'licence', value })
+      .onConflictDoUpdate({ target: schema.setting.key, set: { value, updatedAt: new Date() } });
+    this.invalidate();
+    return l;
   }
 }
 
@@ -105,6 +144,10 @@ export class NodeService {
   /** True when HQ owns products, prices and users, so this server must not edit them. */
   async masterDataLocked(): Promise<boolean> {
     if (!syncConfigured()) return false;
+    // A shop moved to offline manages its own products again.
+    const row = await this.dbs.db.query.setting.findFirst({ where: eq(schema.setting.key, 'licence') });
+    const code = (row?.value as { code?: string } | undefined)?.code;
+    if (code && readSigned<Licence>(code)?.edition === 'offline') return false;
     const b = await this.getLocalBranch();
     return !!b?.syncEnabled;
   }

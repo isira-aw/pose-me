@@ -166,11 +166,48 @@ function AdminLogin() {
           <Button className="w-full" size="lg" loading={busy} onClick={login}>
             Sign in
           </Button>
+          <ForgotPassword />
           <Link to="/pos" className="block text-center text-sm text-slate-500 underline">
             Go to the till
           </Link>
         </div>
       </Card>
+    </div>
+  );
+}
+
+function ForgotPassword() {
+  const [open, setOpen] = useState(false);
+  const [code, setCode] = useState('');
+  const [password, setPassword] = useState('');
+  const reset = async () => {
+    try {
+      const r = await api<{ username: string }>('POST', '/auth/reset-password', { code, password }, { token: null });
+      toast.ok(`Password changed for ${r.username}. Sign in with it now.`);
+      setOpen(false);
+    } catch (e) {
+      toast.error(errorMessage(e));
+    }
+  };
+  if (!open) {
+    return (
+      <button type="button" className="block w-full text-center text-sm text-slate-500 underline" onClick={() => setOpen(true)}>
+        Forgot password?
+      </button>
+    );
+  }
+  return (
+    <div className="space-y-3 border-t pt-3">
+      <p className="text-sm text-slate-500">Contact us for a reset code, then choose a new password.</p>
+      <Field label="Reset code">
+        <Input value={code} onChange={(e) => setCode(e.target.value)} />
+      </Field>
+      <Field label="New password (8 or more characters)">
+        <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+      </Field>
+      <Button className="w-full" onClick={reset} disabled={!code || password.length < 8}>
+        Set new password
+      </Button>
     </div>
   );
 }

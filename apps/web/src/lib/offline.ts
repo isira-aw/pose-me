@@ -6,10 +6,10 @@
  * instant and keeps working when the server cannot be reached. Sales that
  * cannot be sent are queued and sent again automatically.
  */
-import { get as idbGet, set as idbSet } from 'idb-keyval';
+import { get as idbGet, set as idbSet, update as idbUpdate } from 'idb-keyval';
 import { create } from 'zustand';
-import { CreateSaleInput, parseScaleBarcode, PromotionDef, ScaleBarcodeConfig } from '@pos/shared';
-import { api, ApiError, NetworkError } from './api';
+import { CreateSaleInput, flushSaleQueue, parseScaleBarcode, retryQueued, PromotionDef, ScaleBarcodeConfig } from '@pos/shared';
+import { api, NetworkError } from './api';
 
 export interface PosProduct {
   id: string;
@@ -159,6 +159,7 @@ export interface QueuedSale {
   attempts: number;
   /** Set when the server refused the sale; needs a manager to look at it. */
   rejected?: string;
+  lastError?: string;
 }
 
 interface QueueState {
@@ -167,48 +168,47 @@ interface QueueState {
   refresh(): Promise<void>;
   add(body: CreateSaleInput): Promise<void>;
   flush(): Promise<void>;
+  retry(id: string): Promise<void>;
   discard(id: string): Promise<void>;
 }
 
-export const useSaleQueue = create<QueueState>((set, getState) => ({
-  items: [],
-  flushing: false,
-  async refresh() {
-    set({ items: ((await idbGet(QUEUE_KEY)) as QueuedSale[] | undefined) ?? [] });
-  },
-  async add(body) {
-    const items = [...(((await idbGet(QUEUE_KEY)) as QueuedSale[] | undefined) ?? []), { body: { ...body, offline: true }, queuedAt: new Date().toISOString(), attempts: 0 }];
-    await idbSet(QUEUE_KEY, items);
-    set({ items });
-  },
-  async flush() {
-    if (getState().flushing) return;
-    set({ flushing: true });
-    try {
-      let items = ((await idbGet(QUEUE_KEY)) as QueuedSale[] | undefined) ?? [];
-      for (const it of [...items]) {
-        if (it.rejected) continue;
-        try {
-          await api('POST', '/sales', it.body);
-          items = items.filter((x) => x.body.id !== it.body.id);
-        } catch (e) {
-          if (e instanceof NetworkError) break;
-          it.attempts++;
-          if (e instanceof ApiError && e.status < 500) it.rejected = e.message;
-        }
-        await idbSet(QUEUE_KEY, items);
+const readQueue = async () => ((await idbGet(QUEUE_KEY)) as QueuedSale[] | undefined) ?? [];
+
+export const useSaleQueue = create<QueueState>((set, getState) => {
+  /** Reads and writes in one IndexedDB transaction, so no change is lost. */
+  const change = async (fn: (items: QueuedSale[]) => QueuedSale[]) => {
+    let next: QueuedSale[] = [];
+    await idbUpdate<QueuedSale[]>(QUEUE_KEY, (old) => (next = fn(old ?? [])));
+    set({ items: next });
+  };
+
+  return {
+    items: [],
+    flushing: false,
+    async refresh() {
+      set({ items: await readQueue() });
+    },
+    async add(body) {
+      await change((items) => [...items, { body: { ...body, offline: true }, queuedAt: new Date().toISOString(), attempts: 0 }]);
+    },
+    async flush() {
+      if (getState().flushing) return;
+      set({ flushing: true });
+      try {
+        await flushSaleQueue<QueuedSale>({ read: readQueue, update: change }, (it) => api('POST', '/sales', it.body));
+      } finally {
+        set({ flushing: false });
       }
-      set({ items });
-    } finally {
-      set({ flushing: false });
-    }
-  },
-  async discard(id) {
-    const items = (((await idbGet(QUEUE_KEY)) as QueuedSale[] | undefined) ?? []).filter((x) => x.body.id !== id);
-    await idbSet(QUEUE_KEY, items);
-    set({ items });
-  },
-}));
+    },
+    async retry(id) {
+      await change((items) => retryQueued(items, id));
+      await getState().flush();
+    },
+    async discard(id) {
+      await change((items) => items.filter((x) => x.body.id !== id));
+    },
+  };
+});
 
 /** Till-side bill number, unique per till and day: CMB-T1-261203-0042 */
 export function nextBillNumber(branchCode: string, terminalCode: string): string {

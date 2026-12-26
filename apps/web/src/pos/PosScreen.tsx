@@ -266,6 +266,8 @@ export function PosScreen() {
         offline = true;
         toast.info('Server not reachable. Sale saved on this till and will be sent automatically.');
       } else {
+        // The price list on this till may be out of date.
+        if (e instanceof ApiError && e.status === 409) void useCatalog.getState().load(true);
         toast.error(errorMessage(e));
         return false;
       }

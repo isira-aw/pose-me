@@ -1,9 +1,11 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { and, desc, eq, gte, ilike, inArray, lte, or, sql, SQL } from 'drizzle-orm';
+import { and, desc, eq, gte, ilike, inArray, isNull, lte, or, sql, SQL } from 'drizzle-orm';
 import {
+  checkSaleLine,
   computeCart,
   CreateReturnInput,
   CreateSaleInput,
+  mergeReturnLines,
   pointsForAmount,
   PromotionDef,
   ReceiptData,
@@ -18,7 +20,7 @@ import { BusinessError } from '../../common/errors';
 import { StockService } from '../inventory/stock.service';
 import { CustomersService } from '../customers/customers.module';
 
-const { sale, saleLine, salePayment, saleReturn, saleReturnLine, product, promotion, customer, loyaltyTransaction, customerAccountEntry, shift, terminal, branch, user: userT } = schema;
+const { productBarcode, branchPrice, taxRate, sale, saleLine, salePayment, saleReturn, saleReturnLine, product, promotion, customer, loyaltyTransaction, customerAccountEntry, shift, terminal, branch, user: userT } = schema;
 
 export interface SaleListQuery {
   page: number;
@@ -66,12 +68,17 @@ export class SalesService {
     const approvers = new Set<string>();
 
     const result = await this.dbs.tx(async (tx) => {
+      // Checks an offline sale was let through despite failing.
+      const skipped: string[] = [];
       // Shift
       if (s.shifts.requireOpenShift && !input.shiftId) throw new BusinessError('Open a shift before selling');
       if (input.shiftId) {
         const sh = await tx.query.shift.findFirst({ where: eq(shift.id, input.shiftId) });
         if (!sh || sh.terminalId !== terminalId) throw new BusinessError('Shift does not belong to this till');
-        if (sh.status !== 'OPEN' && !input.offline) throw new BusinessError('This shift is closed. Open a new shift.');
+        if (sh.status !== 'OPEN') {
+          if (!input.offline) throw new BusinessError('This shift is closed. Open a new shift.');
+          skipped.push('shift already closed');
+        }
       }
 
       // Products
@@ -79,12 +86,19 @@ export class SalesService {
       const products = new Map((await tx.select().from(product).where(inArray(product.id, productIds))).map((p) => [p.id, p]));
       for (const id of productIds) if (!products.has(id)) throw new BusinessError('A product in the basket no longer exists');
 
+      // The till's prices and tax rates are checked against the price list.
+      const checks = await this.checkPrices(tx, branchId, input.lines, products);
+      const wrong = input.lines.filter((_, i) => checks[i].stalePrice || checks[i].wrongTax);
+      if (wrong.length) {
+        const names = [...new Set(wrong.map((l) => products.get(l.productId)!.name))].join(', ');
+        if (!input.offline) throw new BusinessError(`Price or tax has changed for ${names}. Remove the item and add it again.`, 409);
+        // Already sold while offline: keep the sale and record it for a manager.
+        this.log.warn(`Offline sale ${input.id} price or tax mismatch: ${names}`);
+        await this.audit.log(tx, user, 'SALE_PRICE_MISMATCH', 'sale', input.id, { lines: wrong.map((l) => ({ productId: l.productId, unitPrice: l.unitPrice, taxRate: l.taxRate })) }, branchId);
+      }
+
       // Approvals for price changes and discounts
-      const needsPriceOverride = input.lines.some((l) => {
-        const p = products.get(l.productId)!;
-        return l.originalPrice !== undefined && Math.abs(l.originalPrice - l.unitPrice) > 0.001 && !p.openPrice;
-      });
-      if (needsPriceOverride) approvers.add(await this.approvals.require(user, 'sales:price_override', tokens['sales:price_override'], 'price change'));
+      if (checks.some((c) => c.needsApproval)) approvers.add(await this.approvals.require(user, 'sales:price_override', tokens['sales:price_override'], 'price change'));
       const hasManualDiscount = !!input.cartDiscount?.value || input.lines.some((l) => !!l.manualDiscount?.value);
       for (const l of input.lines) {
         if (l.manualDiscount?.value && !products.get(l.productId)!.allowDiscount) {
@@ -95,7 +109,10 @@ export class SalesService {
       // Promotions exactly as the till applied them
       const promoIds = [...new Set(input.lines.map((l) => l.promotionId).filter((x): x is string => !!x))];
       const promos: PromotionDef[] = promoIds.length
-        ? (await tx.select().from(promotion).where(inArray(promotion.id, promoIds))).map((p) => ({
+        ? (await tx.select().from(promotion).where(inArray(promotion.id, promoIds)))
+            // A switched-off or other branch's promotion only counts if it was already applied offline.
+            .filter((p) => input.offline || (p.isActive && (!p.branchIds.length || p.branchIds.includes(branchId))))
+            .map((p) => ({
             id: p.id,
             name: p.name,
             type: p.type,
@@ -165,8 +182,9 @@ export class SalesService {
         approvers.add(await this.approvals.require(user, 'customers:credit', tokens['customers:credit'], 'credit sale', true));
         const limit = Number(cust.creditLimit);
         if (limit <= 0) throw new BusinessError(`${cust.name} has no credit limit set`);
-        if (Number(cust.balance) + creditAmt > limit + 0.005 && !input.offline) {
-          throw new BusinessError(`Credit limit exceeded. Balance ${Number(cust.balance).toFixed(2)}, limit ${limit.toFixed(2)}`);
+        if (Number(cust.balance) + creditAmt > limit + 0.005) {
+          if (!input.offline) throw new BusinessError(`Credit limit exceeded. Balance ${Number(cust.balance).toFixed(2)}, limit ${limit.toFixed(2)}`);
+          skipped.push('credit limit exceeded');
         }
       }
       const loyaltyAmt = round2(pay.filter((p) => p.method === 'LOYALTY').reduce((a, p) => a + p.amount, 0));
@@ -176,7 +194,10 @@ export class SalesService {
         if (!s.loyalty.enabled) throw new BusinessError('Loyalty is turned off');
         pointsRedeemed = Math.ceil(loyaltyAmt / s.loyalty.pointValue - 1e-9);
         if (pointsRedeemed < s.loyalty.minRedeemPoints) throw new BusinessError(`Minimum ${s.loyalty.minRedeemPoints} points to redeem`);
-        if (pointsRedeemed > cust.points && !input.offline) throw new BusinessError(`${cust.name} has only ${cust.points} points`);
+        if (pointsRedeemed > cust.points) {
+          if (!input.offline) throw new BusinessError(`${cust.name} has only ${cust.points} points`);
+          skipped.push('not enough loyalty points');
+        }
       }
       for (const p of pay) if (p.method === 'VOUCHER' && !p.reference) throw new BusinessError('Enter the voucher number');
       let pointsEarned = 0;
@@ -186,14 +207,17 @@ export class SalesService {
       }
 
       // Stock check
-      if (!s.sales.allowNegativeStock && !input.offline) {
+      if (!s.sales.allowNegativeStock) {
         const need = new Map<string, number>();
         for (const l of cart.lines) if (products.get(l.productId)!.trackStock) need.set(l.productId, round3((need.get(l.productId) ?? 0) + l.qty));
         const levels = await this.stock.levels(tx, branchId, [...need.keys()]);
         for (const [pid, q] of need) {
-          if ((levels.get(pid) ?? 0) < q) throw new BusinessError(`Not enough stock for ${products.get(pid)!.name}`);
+          if ((levels.get(pid) ?? 0) >= q) continue;
+          if (!input.offline) throw new BusinessError(`Not enough stock for ${products.get(pid)!.name}`);
+          skipped.push(`not enough stock for ${products.get(pid)!.name}`);
         }
       }
+      if (skipped.length) await this.audit.log(tx, user, 'OFFLINE_SALE_REVIEW', 'sale', input.id, { skipped }, branchId);
 
       // Number
       const term = await tx.query.terminal.findFirst({ where: eq(terminal.id, terminalId) });
@@ -269,6 +293,25 @@ export class SalesService {
     return this.get(result);
   }
 
+  /** Compares each line with the same price list the till was given. */
+  private async checkPrices(tx: Tx, branchId: string, lines: CreateSaleInput['lines'], products: Map<string, typeof product.$inferSelect>) {
+    const ids = [...products.keys()];
+    const packs = await tx.select().from(productBarcode).where(and(inArray(productBarcode.productId, ids), isNull(productBarcode.deletedAt)));
+    const local = await tx.select().from(branchPrice).where(and(eq(branchPrice.branchId, branchId), inArray(branchPrice.productId, ids)));
+    const taxes = await tx.select().from(taxRate);
+    const fallbackTax = taxes.find((t) => t.isDefault);
+    return lines.map((l) => {
+      const p = products.get(l.productId)!;
+      const tax = p.taxRateId ? taxes.find((t) => t.id === p.taxRateId) : fallbackTax;
+      return checkSaleLine(l, {
+        sellPrice: Number(local.find((x) => x.productId === p.id)?.sellPrice ?? p.sellPrice),
+        taxRate: Number(tax?.rate ?? 0),
+        openPrice: p.openPrice,
+        packs: packs.filter((b) => b.productId === p.id).map((b) => ({ packQty: Number(b.packQty), packPrice: b.packPrice === null ? null : Number(b.packPrice) })),
+      });
+    });
+  }
+
   // ---------- Read ----------
 
   async get(id: string) {
@@ -326,6 +369,15 @@ export class SalesService {
     };
   }
 
+  /**
+   * Holds the bill until the transaction ends, so two returns or voids of the
+   * same bill cannot both pass their checks.
+   */
+  private async lockSale(tx: Tx, id: string) {
+    const [row] = await tx.select({ status: sale.status }).from(sale).where(eq(sale.id, id)).for('update');
+    return row;
+  }
+
   // ---------- Void ----------
 
   async void(id: string, reason: string, tokens: Record<string, string>, user: RequestUser) {
@@ -339,6 +391,10 @@ export class SalesService {
     if (user.branchId && user.branchId !== s.branchId) throw new BusinessError('This bill belongs to another branch', 403);
     const approver = await this.approvals.require(user, 'sales:void', tokens['sales:void'], 'void bill');
     await this.dbs.tx(async (tx) => {
+      // Checked again under the lock: another request may have got here first.
+      if ((await this.lockSale(tx, id)).status !== 'COMPLETED') throw new BusinessError('Sale is already voided');
+      const returned = await tx.query.saleReturn.findFirst({ where: eq(saleReturn.originalSaleId, id), columns: { id: true } });
+      if (returned) throw new BusinessError('This bill has returns. Use a return instead of a void.');
       const products = new Map((await tx.select().from(product).where(inArray(product.id, s.lines.map((l) => l.productId)))).map((p) => [p.id, p]));
       for (const l of s.lines) {
         if (!products.get(l.productId)?.trackStock) continue;
@@ -374,13 +430,14 @@ export class SalesService {
       }
     }
     const lineMap = new Map(s.lines.map((l) => [l.id, l]));
-    const items = input.lines.map((r) => {
+    const items = mergeReturnLines(input.lines).map((r) => {
       const l = lineMap.get(r.saleLineId);
       if (!l) throw new BusinessError('Item is not on this bill');
+      // Checked again under the lock below; this one answers before asking for approval.
       const remaining = round3(Number(l.qty) - Number(l.returnedQty));
-      if (r.qty <= 0 || r.qty > remaining + 0.0005) throw new BusinessError(`${l.name}: only ${remaining} can be returned`);
+      if (r.qty > remaining + 0.0005) throw new BusinessError(`${l.name}: only ${remaining} can be returned`);
       const ratio = r.qty / Number(l.qty);
-      return { l, qty: r.qty, restock: r.restock !== false, amount: round2(Number(l.lineTotal) * ratio), tax: round2(Number(l.taxAmount) * ratio) };
+      return { l, qty: r.qty, restock: r.restock, amount: round2(Number(l.lineTotal) * ratio), tax: round2(Number(l.taxAmount) * ratio) };
     });
     const total = round2(items.reduce((a, i) => a + i.amount, 0));
     const taxTotal = round2(items.reduce((a, i) => a + i.tax, 0));
@@ -397,6 +454,26 @@ export class SalesService {
     if (input.refundMethod === 'LOYALTY') throw new BusinessError('Refund to points is not supported. Choose cash, card or credit.');
 
     const id = await this.dbs.tx(async (tx) => {
+      const locked = await this.lockSale(tx, s.id);
+      // A retry of this same return that was waiting on the lock.
+      if (await tx.query.saleReturn.findFirst({ where: eq(saleReturn.id, input.id), columns: { id: true } })) return input.id;
+      if (locked.status !== 'COMPLETED') throw new BusinessError('A voided bill cannot be returned');
+      const current = await tx.select().from(saleLine).where(eq(saleLine.saleId, s.id));
+      for (const l of current) {
+        const asked = round3(items.filter((i) => i.l.id === l.id).reduce((a, i) => a + i.qty, 0));
+        const remaining = round3(Number(l.qty) - Number(l.returnedQty));
+        if (asked > remaining + 0.0005) throw new BusinessError(`${l.name}: only ${remaining} can be returned`);
+      }
+      // Money never paid cannot be handed back: the credit part goes back to the account.
+      if (input.refundMethod !== 'CREDIT') {
+        const onCredit = s.payments.filter((p) => p.method === 'CREDIT').reduce((a, p) => a + Number(p.amount), 0);
+        if (onCredit > 0) {
+          const earlier = await tx.select().from(saleReturn).where(eq(saleReturn.originalSaleId, s.id));
+          const paidBack = earlier.filter((r) => r.refundMethod !== 'CREDIT').reduce((a, r) => a + Number(r.total), 0);
+          const left = round2(Number(s.total) - onCredit - paidBack);
+          if (total > left + 0.005) throw new BusinessError(`Only ${Math.max(0, left).toFixed(2)} of this bill was paid. Refund to the customer account instead.`);
+        }
+      }
       const number = await this.seq.docNumber(tx, await this.node.branchCode(branchId), 'RET');
       const pointsReversed = s.customerId && s.pointsEarned && Number(s.total) > 0 ? Math.floor((s.pointsEarned * total) / Number(s.total)) : 0;
       await tx.insert(saleReturn).values({

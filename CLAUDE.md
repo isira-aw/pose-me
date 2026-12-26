@@ -23,7 +23,7 @@ TypeScript everywhere. pnpm monorepo (`packageManager` pnpm 10.28, Node 20 or ne
 | `apps/web` | React 18, Vite, Tailwind 4, TanStack Query, Zustand, HashRouter. Contains both the till (`src/pos`) and the back office (`src/admin`). |
 | `apps/terminal` | Electron shell for till PCs. Adds raw printing, cash drawer, silent print, customer display window through `window.posBridge`. |
 | `config/shop.config.json` | The white-label file read on first start. |
-| `deploy/` | Docker compose for central and branch, Windows installer for a branch server. |
+| `deploy/` | Windows installer and backup for a branch server. |
 | `docs/` | Architecture, deployment, hardware, operations. |
 
 Server modules live in `apps/server/src/modules/`: auth, catalog, inventory, customers, sales, cash, purchasing, users, system, devices, reports, sync. `modules/sales/sales.service.ts` is the core. `apps/server/src/common/` holds the auth guard, shared services (sequences, audit, settings, node info, approvals) and error helpers. The schema is `apps/server/src/db/schema.ts`.
@@ -36,7 +36,7 @@ Run from the repo root.
 pnpm install
 pnpm build            # shared, then web, then server
 pnpm typecheck        # all packages
-pnpm test             # shared unit tests only (14), no database needed
+pnpm test             # shared unit tests only (26), no database needed
 pnpm db:migrate       # needs DATABASE_URL, run after build
 pnpm db:seed          # demo data
 pnpm test:e2e         # 22 API checks, needs a running, freshly seeded server
@@ -51,17 +51,19 @@ Run the server: copy `apps/server/.env.example` to `apps/server/.env`, set `DATA
 
 Server modes (`SERVER_MODE`): `central` is HQ or cloud. `branch` is a local LAN server and needs `BRANCH_CODE`, and for syncing also `HQ_URL` and `SYNC_KEY`. A branch without `HQ_URL` runs standalone.
 
-`test:e2e` expects the server already running and seeded on :4000 (optional URL argument). `test:sync` expects the seeded HQ on :4000 and an empty branch database (`BRANCH_DB`, default `postgresql://postgres:postgres@localhost:5432/pos_branch`), and starts the branch server on :4001 itself.
+`test:e2e` expects the server already running and seeded on :4000 (optional URL argument). `test:sync` expects the seeded HQ on :4000 and an empty branch database (`BRANCH_DB`, default `postgresql://postgres:postgres@localhost:5432/pos_branch`), and starts the branch server on :4001 itself (it also listens on :4002 to simulate an internet outage). Start the HQ server with `SYNC_SAFE_LAG_SEC=1` for it.
 
 ## 4. Rules that must hold
 
 Break these and the system will lose money or data.
 
 1. **Money is integer minor units.** Use `packages/shared/src/money.ts`. No floats for currency.
-2. **One pricing engine.** `computeCart` in shared is used by the till (for display and offline) and by the server (for the authoritative total). Change pricing only there. Per line the best promotion wins (PERCENT, AMOUNT, FIXED_PRICE, BUY_X_GET_Y, MULTI_BUY), then manual discounts, then the cart discount is spread over lines, then VAT (inclusive or exclusive per `tax.pricesIncludeTax`), then cash rounding.
+2. **The server checks till prices** (`price-check.ts`). Online sales with a wrong price or tax are refused; offline sales are kept and audit logged. **One pricing engine.** `computeCart` in shared is used by the till (for display and offline) and by the server (for the authoritative total). Change pricing only there. Per line the best promotion wins (PERCENT, AMOUNT, FIXED_PRICE, BUY_X_GET_Y, MULTI_BUY), then manual discounts, then the cart discount is spread over lines, then VAT (inclusive or exclusive per `tax.pricesIncludeTax`), then cash rounding.
 3. **Sales are idempotent.** The till generates the sale UUID and bill number. Re-posting the same sale must not create a second one. Keep this when touching `sales.service.ts` or the offline queue.
 4. **Ledgers are append-only.** Stock movements, loyalty points and customer credit are ledgers. `stock_level`, `customer.points` and `customer.balance` are caches that are rebuilt after sync. Never edit a ledger row. Correct with a new row.
 5. **Sync has a fixed design.**
+   - Rows the other side rejects are kept in `sync_state.retry` and tried again (`SYNC_RETRY_SEC`, default 300).
+   - HQ accepts from a branch only that branch's own rows, and never owner, accountant or developer accounts.
    - Every synced table has `updated_at`, `row_version`, `version_at`, `sync_origin` (added by `syncCols()` in the schema).
    - A global sequence `pos_sync_seq` and the trigger `pos_bump_row_version()` set the version on every write (migration `0001_sync_triggers.sql`).
    - Readers only take rows older than `SAFE_LAG_SECONDS` (20 s) so an uncommitted lower version is not skipped.
@@ -86,14 +88,18 @@ Break these and the system will lose money or data.
 
 ## 6. State at handover
 
-Verified in the build environment (Linux, clean PostgreSQL): shared unit tests (14), e2e (22), sync (10), typecheck in all four packages, production bundle boots on an empty database, web build works.
+Verified in the build environment (Linux, clean PostgreSQL): shared unit tests (22 as of 2026-12-26), e2e (22), sync (10), typecheck in all four packages, production bundle boots on an empty database, web build works.
 
 Not verified, treat as untested:
 - The Electron app was never launched.
-- Docker images were never built (no Docker daemon was available).
+- Docker files were removed on 2026-12-27 at the owner's request. Planned online hosting: Firebase (portals, logins, functions) with Supabase PostgreSQL. Not built.
 - No real printer, cash drawer, scanner or scale was tested. Only the byte output is unit tested.
 - Behaviour on Node 26 and on Windows paths. The user's PC has Node 26 and was getting set up when this was written.
 - The repo was copied to `D:\a2z_max\pose-me` on the user's PC and committed there. The first `git push` failed with 403 because GitHub account `isira-aw` has no write access to `a2z-max/pose-me`. This is an access problem, not a code problem.
+
+Single installer (added 2026-12-26): `apps/terminal/src/local-server.ts` runs the bundled PostgreSQL and server, `main-pc.ts` handles first run and tray, `scripts/stage-server.mjs` gathers the files (needs `PG_DIR`). The `.exe` builds and the unpacked app passed first-run and restart checks; the installer has not been run. Product plan: `docs/PLAN.md`.
+
+Licences (`apps/server/src/common/licence.ts`, rules in `packages/shared/src/licence.ts`, vendor tool `tools/licence.mjs`) are **off until `VENDOR_PUBLIC_KEY` is filled in**. A licence never stops selling. `node apps/server/test/licence-test.mjs` needs an empty database (`LICENCE_DB`). Backup and restore for the single installer is in `local-server.ts`.
 
 ## 7. Known limits in v1
 

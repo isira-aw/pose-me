@@ -8,7 +8,7 @@
     "build": "tsc -p tsconfig.json && node scripts/copy-web.mjs",
     "dev": "pnpm run build && electron .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "dist:win": "pnpm run build && electron-builder --win nsis --x64",
+    "dist:win": "pnpm run build && node scripts/stage-server.mjs && electron-builder --win nsis --x64",
     "dist:linux": "pnpm run build && electron-builder --linux AppImage"
   },
   "devDependencies": {
@@ -21,8 +21,9 @@
     "appId": "lk.pos.terminal",
     "productName": "POS Till",
     "files": ["dist/**", "web/**", "package.json"],
+    "extraResources": [{ "from": "stage", "to": ".", "filter": ["**/*"] }],
     "directories": { "output": "release" },
     "win": { "target": "nsis" },
-    "nsis": { "oneClick": false, "perMachine": true, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true }
+    "nsis": { "include": "installer.nsh", "oneClick": false, "perMachine": true, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true }
   }
 }

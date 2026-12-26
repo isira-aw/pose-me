@@ -1,0 +1,1 @@
+ALTER TABLE "sync_state" ADD COLUMN "retry" jsonb DEFAULT '{}'::jsonb NOT NULL;

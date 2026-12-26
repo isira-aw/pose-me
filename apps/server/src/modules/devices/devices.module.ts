@@ -139,6 +139,7 @@ export class DevicesController {
     @CurrentUser() u: RequestUser,
   ) {
     const hw = await this.hw(u);
+    if ((await this.sales.get(saleId)).branchId !== u.terminalBranchId) throw new BusinessError('This bill belongs to another branch', 403);
     const data = await this.sales.receipt(saleId, !!b.copy);
     data.paperWidth = hw.receiptPrinter.paperWidth ?? data.paperWidth;
     await this.printer.toPrinter(hw.receiptPrinter, receiptToEscPos(data, { openDrawer: !!b.openDrawer && hw.cashDrawer.enabled }));
@@ -150,6 +151,7 @@ export class DevicesController {
   @HttpCode(200)
   async printReturn(@Param('returnId', ParseUUIDPipe) id: string, @Body() b: { openDrawer?: boolean }, @CurrentUser() u: RequestUser) {
     const hw = await this.hw(u);
+    if ((await this.sales.getReturn(id)).branchId !== u.terminalBranchId) throw new BusinessError('This return belongs to another branch', 403);
     const data = await this.sales.returnReceipt(id);
     await this.printer.toPrinter(hw.receiptPrinter, receiptToEscPos(data, { openDrawer: !!b?.openDrawer && hw.cashDrawer.enabled }));
     return { ok: true };

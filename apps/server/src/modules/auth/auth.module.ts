@@ -3,12 +3,13 @@ import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
 import { and, eq, isNull, or } from 'drizzle-orm';
 import { z } from 'zod';
-import { AuthUser, effectivePermissions, MODULE_ACTIONS, Role } from '@pos/shared';
+import { AuthUser, effectivePermissions, MODULE_ACTIONS, PasswordReset, Role } from '@pos/shared';
 import { config } from '../../config';
 import { DbService, schema } from '../../db/client';
 import { CurrentUser, Perm, Public, RequestUser, TerminalTokenPayload, UserTokenPayload, OverrideTokenPayload } from '../../common/auth';
 import { ZodPipe } from '../../common/zod';
 import { AuditService, NodeService, SettingsService } from '../../common/services';
+import { readSigned } from '../../common/licence';
 import { BusinessError } from '../../common/errors';
 
 /** Simple per-key attempt limiter against PIN and password guessing. */
@@ -40,7 +41,28 @@ export class AuthService {
     private dbs: DbService,
     private jwt: JwtService,
     private audit: AuditService,
+    private settings: SettingsService,
   ) {}
+
+  /** The owner chooses a new password using a one-time code we gave them. */
+  async resetPassword(code: string, password: string, ip: string) {
+    const key = `reset:${ip}`;
+    this.limiter.check(key);
+    const r = readSigned<PasswordReset>(code);
+    const shop = await this.settings.licence();
+    const today = (await this.settings.now()).toISOString().slice(0, 10);
+    const used = r && (await this.dbs.db.query.auditLog.findFirst({ where: and(eq(schema.auditLog.action, 'PASSWORD_RESET_BY_CODE'), eq(schema.auditLog.entity, r.id)) }));
+    const u = r && (await this.dbs.db.query.user.findFirst({ where: eq(schema.user.username, r.username) }));
+    if (!r || r.type !== 'reset' || r.shopId !== shop?.shopId || r.expires < today || used || !u) {
+      this.limiter.fail(key);
+      throw new BusinessError('This reset code is not valid or has already been used.');
+    }
+    await this.dbs.db.update(schema.user).set({ passwordHash: await bcrypt.hash(password, 10) }).where(eq(schema.user.id, u.id));
+    this.limiter.ok(key);
+    // entity holds the code id, so the same code cannot be used twice.
+    await this.audit.log(null, u, 'PASSWORD_RESET_BY_CODE', r.id, u.id, { ip }, u.branchId);
+    return { ok: true, username: u.username };
+  }
 
   toAuthUser(u: typeof schema.user.$inferSelect): AuthUser {
     return {
@@ -203,6 +225,16 @@ export class AuthController {
   async me(@CurrentUser() user: RequestUser) {
     const u = await this.dbs.db.query.user.findFirst({ where: eq(schema.user.id, user.id) });
     return { ...this.auth.toAuthUser(u!), terminalId: user.terminalId, terminalBranchId: user.terminalBranchId };
+  }
+
+  @Public()
+  @Post('reset-password')
+  @HttpCode(200)
+  reset(
+    @Body(new ZodPipe(z.object({ code: z.string().min(20).max(4000), password: z.string().min(8).max(200) }))) b: { code: string; password: string },
+    @Req() req: { ip: string },
+  ) {
+    return this.auth.resetPassword(b.code, b.password, req.ip);
   }
 
   @Post('change-password')

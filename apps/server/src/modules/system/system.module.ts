@@ -1,8 +1,9 @@
 import { Body, Controller, Get, HttpCode, Injectable, Module, NotFoundException, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
 import { and, desc, eq, gte, ilike, lte, sql, SQL } from 'drizzle-orm';
 import { z } from 'zod';
-import { DEFAULT_TERMINAL_HARDWARE, mergeSettings, ShopSettings, TerminalHardware } from '@pos/shared';
+import { branchLimit, DEFAULT_TERMINAL_HARDWARE, isExpired, mergeSettings, ShopSettings, TerminalHardware } from '@pos/shared';
 import { config } from '../../config';
+import { licensingOn } from '../../common/licence';
 import { DbService, schema } from '../../db/client';
 import { CurrentUser, Perm, Public, RequestUser, scopeBranch, seesAllBranches } from '../../common/auth';
 import { AuditService, NodeService, SettingsService } from '../../common/services';
@@ -60,6 +61,9 @@ export class SystemService {
   }
 
   async saveBranch(id: string | null, data: z.infer<typeof zBranch>, user: RequestUser) {
+    if (data.isActive && (!id || (await this.dbs.db.query.branch.findFirst({ where: eq(branch.id, id) }))?.isActive === false)) {
+      await this.assertBranchAllowed();
+    }
     if (id) {
       const isManage = user.permissions.has('branches:manage');
       if (!isManage && user.branchId !== id) throw new BusinessError('You can only edit your own branch', 403);
@@ -74,6 +78,30 @@ export class SystemService {
     const [b] = await this.dbs.db.insert(branch).values(data).returning();
     await this.audit.log(null, user, 'BRANCH_CREATED', 'branch', b.id, data, b.id);
     return b;
+  }
+
+  private async assertBranchAllowed() {
+    if (!licensingOn()) return;
+    const limit = branchLimit(await this.settings.licence());
+    const active = await this.dbs.db.select({ id: branch.id }).from(branch).where(eq(branch.isActive, true));
+    if (active.length >= limit) {
+      throw new BusinessError(`Your licence allows ${limit} branch${limit === 1 ? '' : 'es'}. Contact us to add more.`, 403);
+    }
+  }
+
+  async licenceStatus() {
+    const l = await this.settings.licence();
+    return {
+      required: licensingOn(),
+      licence: l && { shopId: l.shopId, shopName: l.shopName, edition: l.edition, branches: branchLimit(l), expires: l.expires },
+      expired: !!l && isExpired(l.expires, await this.settings.now()),
+    };
+  }
+
+  async installLicence(code: string, user: RequestUser) {
+    const l = await this.settings.installLicence(code);
+    await this.audit.log(null, user, 'LICENCE_INSTALLED', 'setting', 'licence', { edition: l.edition, branches: l.branches, expires: l.expires });
+    return this.licenceStatus();
   }
 
   async updateSettings(patch: Partial<ShopSettings>, user: RequestUser) {
@@ -187,6 +215,18 @@ export class SystemController {
     if (!body || typeof body !== 'object') throw new BusinessError('Invalid settings');
     delete (body as Record<string, unknown>)._meta;
     return this.svc.updateSettings(body, u);
+  }
+
+  @Get('licence')
+  @Perm('system:settings')
+  licence() {
+    return this.svc.licenceStatus();
+  }
+
+  @Put('licence')
+  @Perm('system:settings')
+  setLicence(@Body(new ZodPipe(z.object({ code: z.string().min(20).max(4000) }))) b: { code: string }, @CurrentUser() u: RequestUser) {
+    return this.svc.installLicence(b.code, u);
   }
 
   @Get('terminals')

@@ -11,3 +11,4 @@ coverage
 apps/server/uploads
 *.tsbuildinfo
 apps/terminal/web
+apps/terminal/stage

@@ -736,7 +736,7 @@ export function BillsModal({ onClose }: { onClose: () => void }) {
 // ---------- Offline queue ----------
 
 export function QueueModal({ onClose }: { onClose: () => void }) {
-  const { items, flush, discard, flushing } = useSaleQueue();
+  const { items, flush, retry, discard, flushing } = useSaleQueue();
   return (
     <Modal title="Sales waiting to send" onClose={onClose} size="md" footer={<Button loading={flushing} onClick={() => flush()}>Send now</Button>}>
       <p className="mb-3 text-sm text-slate-600">These sales were made while the server could not be reached. They are kept safely on this till and sent automatically.</p>
@@ -746,9 +746,15 @@ export function QueueModal({ onClose }: { onClose: () => void }) {
             <div className="font-medium">{it.body.number}</div>
             <div className="text-xs text-slate-500">{dateTime(it.queuedAt)}</div>
             {it.rejected && <div className="text-xs text-red-600">Refused by server: {it.rejected}</div>}
+            {!it.rejected && it.lastError && <div className="text-xs text-amber-600">Will try again: {it.lastError}</div>}
           </div>
           <div className="flex items-center gap-2">
             <span className="num">{money(it.body.clientTotal ?? 0)}</span>
+            {it.rejected && (
+              <Button size="sm" disabled={flushing} onClick={() => retry(it.body.id)}>
+                Retry
+              </Button>
+            )}
             {it.rejected && (
               <Button size="sm" variant="danger" onClick={() => confirm('Remove this sale from the till? Write it down first.') && discard(it.body.id)}>
                 Remove

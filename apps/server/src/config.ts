@@ -40,6 +40,8 @@ if (process.env.NODE_ENV === 'production' && jwtSecret.length < 32) {
 export const config = {
   mode,
   port: Number(process.env.PORT ?? 4000),
+  /** How many reverse proxies are in front. 0 = none, so X-Forwarded-For is ignored. */
+  trustProxy: Number(process.env.TRUST_PROXY ?? 0),
   host: process.env.HOST ?? '0.0.0.0',
   databaseUrl: req('DATABASE_URL', 'postgresql://postgres:postgres@localhost:5432/pos'),
   dbPoolSize: Number(process.env.DB_POOL_SIZE ?? 20),

@@ -248,6 +248,43 @@ function TerminalEditor({ terminal, onClose }: { terminal: Partial<TerminalRow>;
 
 type SettingsTab = 'brand' | 'sales' | 'receipt' | 'loyalty' | 'scale' | 'labels' | 'shifts';
 
+function LicenceCard() {
+  const qc = useQueryClient();
+  const [code, setCode] = useState('');
+  const q = useQuery({
+    queryKey: ['licence'],
+    queryFn: () => api<{ required: boolean; expired: boolean; licence: { shopName: string; shopId: string; edition: string; branches: number; expires: string | null } | null }>('GET', '/licence'),
+  });
+  if (!q.data?.required) return null;
+  const l = q.data.licence;
+  const install = async () => {
+    try {
+      await api('PUT', '/licence', { code });
+      toast.ok('Licence installed');
+      setCode('');
+      void qc.invalidateQueries({ queryKey: ['licence'] });
+      void qc.invalidateQueries({ queryKey: ['settings'] });
+    } catch (e) {
+      toast.error(errorMessage(e));
+    }
+  };
+  return (
+    <Card className="mb-4 max-w-3xl" title="Licence">
+      <p className="text-sm">
+        {l
+          ? `${l.shopName} · ${l.edition} · ${l.branches} branch(es) · ${l.expires ? `${q.data.expired ? 'EXPIRED' : 'valid to'} ${l.expires}` : 'no end date'} · shop id ${l.shopId}`
+          : 'No licence installed. Bills are marked as an unlicensed copy.'}
+      </p>
+      <div className="mt-3 flex gap-2">
+        <Input placeholder="Paste a licence code" value={code} onChange={(e) => setCode(e.target.value)} />
+        <Button onClick={install} disabled={!code}>
+          Install
+        </Button>
+      </div>
+    </Card>
+  );
+}
+
 export function SettingsPage() {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ['settings'], queryFn: () => api<ShopSettings & { _meta: { mode: string; masterDataLocked: boolean } }>('GET', '/settings') });
@@ -274,6 +311,7 @@ export function SettingsPage() {
   return (
     <div>
       <PageHeader title="Settings" subtitle={locked ? 'This branch server follows head office. Change settings in the HQ back office.' : undefined} actions={!locked && <Button onClick={save}>Save settings</Button>} />
+      <LicenceCard />
       <Tabs
         tabs={[
           { id: 'brand', label: 'Shop & brand' },

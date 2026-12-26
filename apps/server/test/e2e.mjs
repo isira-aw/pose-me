@@ -127,6 +127,9 @@ await step('tampered total is rejected', async () => {
   body.lines[0].originalPrice = 1;
   body.payments = [{ method: 'CASH', amount: 5000 }];
   await api('POST', '/sales', { token: C, terminal: TT, body, expect: 409 });
+  // Also refused when the till sends no total to compare against.
+  delete body.clientTotal;
+  await api('POST', '/sales', { token: C, terminal: TT, body, expect: 409 });
 });
 await step('big discount needs a manager PIN', async () => {
   const { cart, body } = buildSale([line(rice, 2)], { cartDiscount: { type: 'PERCENT', value: 20 } });
@@ -181,6 +184,8 @@ await step('partial return with manager approval and restock', async () => {
   const body = { id: randomUUID(), originalSaleId: sale1.id, lines: [{ saleLineId: riceLine.id, qty: 1 }], refundMethod: 'CASH', reason: 'Damaged bag', shiftId: shift.id };
   await api('POST', '/sales/returns', { token: C, terminal: TT, body: { ...body, lines: [{ saleLineId: riceLine.id, qty: 2 }] }, expect: 422 });
   const ov = await api('POST', '/auth/override', { token: C, terminal: TT, body: { username: 'cmb.manager', secret: '2222', permission: 'returns:approve' } });
+  const twice = [{ saleLineId: riceLine.id, qty: 1 }, { saleLineId: riceLine.id, qty: 1 }];
+  await api('POST', '/sales/returns', { token: C, terminal: TT, body: { ...body, lines: twice, overrideTokens: { 'returns:approve': ov.overrideToken } }, expect: 422 });
   ret = await api('POST', '/sales/returns', { token: C, terminal: TT, body: { ...body, overrideTokens: { 'returns:approve': ov.overrideToken } } });
   assert.equal(Number(ret.total), Number(riceLine.lineTotal));
   const after = await api('GET', `/inventory/stock?branchId=${CMB.id}&search=Keeri`, { token: O });

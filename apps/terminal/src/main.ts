@@ -19,6 +19,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
+import * as mainPc from './main-pc';
 
 interface TillConfig {
   kiosk: boolean;
@@ -54,11 +55,26 @@ let displayWindow: BrowserWindow | null = null;
 // One copy of the till app only (two copies would fight over printers).
 if (!app.requestSingleInstanceLock()) app.quit();
 app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  }
+  showTill();
 });
+
+function showTill() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function openBackOffice() {
+  const win = new BrowserWindow({
+    width: 1366,
+    height: 800,
+    autoHideMenuBar: true,
+    title: 'Back office',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: false },
+  });
+  void win.loadURL('app://pos/index.html#/');
+}
 
 function sendRaw(host: string, port: number, data: Buffer): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -173,13 +189,21 @@ function createWindow(cfg: TillConfig) {
   // Keep links to the outside world out of the till window.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => (url.includes('#/display') ? (openCustomerDisplay(), { action: 'deny' }) : { action: 'deny' }));
   mainWindow.on('close', (e) => {
+    // On the Main PC closing the till only hides it: other tills need the server.
+    if (mainPc.isMainPc()) {
+      if (!mainPc.quitting) {
+        e.preventDefault();
+        mainWindow!.hide();
+      }
+      return;
+    }
     if (!cfg.kiosk) return;
     const choice = dialog.showMessageBoxSync(mainWindow!, { type: 'question', buttons: ['Stay open', 'Close till app'], defaultId: 0, message: 'Close the till app?' });
     if (choice === 0) e.preventDefault();
   });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   const cfg = loadConfig();
   protocol.handle('app', (req) => {
     const url = new URL(req.url);
@@ -195,8 +219,13 @@ app.whenReady().then(() => {
       : null,
   );
   registerIpc();
+  // Stay open while the setup window closes and before the till window exists.
+  const keepOpen = () => {};
+  app.on('window-all-closed', keepOpen);
+  await mainPc.prepare();
   createWindow(cfg);
+  mainPc.addTray(showTill, openBackOffice);
+  app.off('window-all-closed', keepOpen);
+  app.on('window-all-closed', () => app.quit());
   if (cfg.customerDisplay) setTimeout(openCustomerDisplay, 1500);
 });
-
-app.on('window-all-closed', () => app.quit());

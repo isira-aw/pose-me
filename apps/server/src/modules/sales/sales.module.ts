@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Module, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, HttpCode, Module, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { CreateReturnInput, CreateSaleInput, receiptToHtml } from '@pos/shared';
 import { CurrentUser, Perm, RequestUser, scopeBranch } from '../../common/auth';
@@ -60,6 +60,13 @@ const zSaleQuery = zPage.extend({
   status: z.enum(['COMPLETED', 'VOIDED']).optional(),
 });
 
+/** A branch user cannot open another branch's documents. */
+function inBranch<T extends { branchId: string }>(doc: T, user: RequestUser): T {
+  const scope = scopeBranch(user);
+  if (scope && doc.branchId !== scope) throw new ForbiddenException('This belongs to another branch');
+  return doc;
+}
+
 @Controller('sales')
 export class SalesController {
   constructor(private svc: SalesService) {}
@@ -110,37 +117,40 @@ export class SalesController {
 
   @Get('returns/:id')
   @Perm('returns:view')
-  getReturn(@Param('id', ParseUUIDPipe) id: string) {
-    return this.svc.getReturn(id);
+  async getReturn(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() u: RequestUser) {
+    return inBranch(await this.svc.getReturn(id), u);
   }
 
   @Get('returns/:id/receipt')
   @Perm('returns:view', 'returns:create')
-  returnReceipt(@Param('id', ParseUUIDPipe) id: string) {
+  async returnReceipt(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() u: RequestUser) {
+    inBranch(await this.svc.getReturn(id), u);
     return this.svc.returnReceipt(id);
   }
 
   @Get('by-number/:number')
   @Perm('sales:view', 'returns:create')
-  byNumber(@Param('number') number: string) {
-    return this.svc.getByNumber(number);
+  async byNumber(@Param('number') number: string, @CurrentUser() u: RequestUser) {
+    return inBranch(await this.svc.getByNumber(number), u);
   }
 
   @Get(':id')
   @Perm('sales:view', 'returns:create', 'sales:create')
-  get(@Param('id', ParseUUIDPipe) id: string) {
-    return this.svc.get(id);
+  async get(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() u: RequestUser) {
+    return inBranch(await this.svc.get(id), u);
   }
 
   @Get(':id/receipt')
   @Perm('sales:create', 'sales:reprint', 'sales:view')
-  receipt(@Param('id', ParseUUIDPipe) id: string, @Query('copy') copy?: string) {
+  async receipt(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() u: RequestUser, @Query('copy') copy?: string) {
+    inBranch(await this.svc.get(id), u);
     return this.svc.receipt(id, copy === 'true');
   }
 
   @Get(':id/receipt.html')
   @Perm('sales:create', 'sales:reprint', 'sales:view')
-  async receiptHtml(@Param('id', ParseUUIDPipe) id: string, @Query('copy') copy?: string) {
+  async receiptHtml(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() u: RequestUser, @Query('copy') copy?: string) {
+    inBranch(await this.svc.get(id), u);
     return { html: receiptToHtml(await this.svc.receipt(id, copy === 'true')) };
   }
 

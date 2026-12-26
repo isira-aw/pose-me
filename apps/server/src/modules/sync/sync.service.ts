@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, UnauthorizedException } from '@nestjs/common';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
-import { and, asc, eq, getTableColumns, gt, isNull, or, sql, SQL } from 'drizzle-orm';
-import { SyncStatus } from '@pos/shared';
+import { and, asc, eq, getTableColumns, gt, inArray, isNull, or, sql, SQL } from 'drizzle-orm';
+import { ALL_BRANCH_ROLES, permissionsForRole, Role, SyncStatus } from '@pos/shared';
 import { config, syncConfigured } from '../../config';
 import { DbService, schema, Tx } from '../../db/client';
 import { AuthGuard } from '../../common/auth';
@@ -12,6 +12,21 @@ import { CustomersService } from '../customers/customers.module';
 import { BATCH, ENTITY_BY_NAME, PULLED, PUSHED, SAFE_LAG_SECONDS, SyncEntity } from './entities';
 
 type Row = Record<string, unknown>;
+/** Line tables carry no branch of their own: it comes from the parent document. */
+const PARENT: Record<string, [string, string]> = {
+  saleLine: ['saleId', 'sale'],
+  salePayment: ['saleId', 'sale'],
+  saleReturnLine: ['returnId', 'saleReturn'],
+  stockAdjustmentLine: ['adjustmentId', 'stockAdjustment'],
+  stockTransferLine: ['transferId', 'stockTransfer'],
+  purchaseOrderLine: ['orderId', 'purchaseOrder'],
+  goodsReceiptLine: ['receiptId', 'goodsReceipt'],
+  purchaseReturnLine: ['returnId', 'purchaseReturn'],
+};
+type PushReply = { conflicts?: { id: unknown }[] };
+/** How long to wait before trying rejected rows again. */
+const RETRY_SEC = Number(process.env.SYNC_RETRY_SEC ?? 300);
+const waiting = (r: schema.SyncRetry) => [...Object.values(r.push ?? {}), ...Object.values(r.pull ?? {})].reduce((n, x) => n + x.length, 0);
 const TRACKING = new Set(['rowVersion', 'versionAt', 'syncOrigin']);
 const snake = (k: string) => k.replace(/[A-Z]/g, (m) => '_' + m.toLowerCase());
 const uuidOnly = (v: string) => v.replace(/[^0-9a-f-]/gi, '');
@@ -169,13 +184,49 @@ export class SyncService {
     return true;
   }
 
+  private async existing(e: SyncEntity, ids: string[]) {
+    const t = e.table as unknown as typeof schema.sale;
+    const found = ids.length ? ((await this.dbs.db.select().from(e.table).where(inArray(t.id, ids))) as Row[]) : [];
+    return new Map(found.map((r) => [String(r.id), r]));
+  }
+
+  /**
+   * The rows a branch may write: its own, judged by both what it sends and
+   * what HQ already holds under the same id. A branch can never create or
+   * change an account that sees every branch.
+   */
+  private async allowedFrom(e: SyncEntity, rows: Row[], branchId: string): Promise<Row[]> {
+    const current = await this.existing(e, rows.map((r) => String(r.id)));
+    const link = PARENT[e.name];
+    const parentIds = link ? [...rows, ...current.values()].map((r) => String(r[link[0]])) : [];
+    const parents = link ? await this.existing(ENTITY_BY_NAME.get(link[1])!, [...new Set(parentIds)]) : new Map<string, Row>();
+    const parentOk = (r: Row) => {
+      const parent = parents.get(String(r[link![0]]));
+      return !parent || this.ownedBy(ENTITY_BY_NAME.get(link![1])!, parent, branchId);
+    };
+    const managerMax = new Set<string>(permissionsForRole('BRANCH_MANAGER'));
+    return rows.filter((row) => {
+      const old = current.get(String(row.id));
+      if (!this.ownedBy(e, row, branchId)) return false;
+      if (link) return parentOk(row) && (!old || parentOk(old));
+      if (old && 'branchId' in old && e.name !== 'stockTransfer' && old.branchId !== branchId) return false;
+      if (old && e.name === 'stockTransfer' && !this.ownedBy(e, old, branchId)) return false;
+      if (e.name === 'user') {
+        if (ALL_BRANCH_ROLES.includes(row.role as Role) || (old && ALL_BRANCH_ROLES.includes(old.role as Role))) return false;
+        row.extraPermissions = ((row.extraPermissions as string[] | undefined) ?? []).filter((x) => managerMax.has(x));
+      }
+      return true;
+    });
+  }
+
   async receivePush(branchId: string, entityName: string, rows: Row[]) {
     const e = ENTITY_BY_NAME.get(entityName);
     if (!e || e.direction === 'down') throw new BusinessError(`Entity ${entityName} cannot be pushed`, 400);
     // A branch may only change its own rows. Others (e.g. a head-office
     // user record touched at the branch) are dropped, never applied.
-    const foreign = rows.filter((r) => !this.ownedBy(e, r, branchId));
-    rows = rows.filter((r) => this.ownedBy(e, r, branchId));
+    const allowed = await this.allowedFrom(e, rows, branchId);
+    const foreign = rows.filter((r) => !allowed.includes(r));
+    rows = allowed;
     return this.dbs.tx(async (tx) => {
       await tx.execute(sql.raw(`SET LOCAL pos.sync_origin = '${uuidOnly(branchId)}'`));
       if (foreign.length) {
@@ -241,34 +292,81 @@ export class SyncService {
     return (await res.json()) as T;
   }
 
+  private async applyPulled(e: SyncEntity, rows: Row[]) {
+    return this.dbs.tx(async (tx) => {
+      await tx.execute(sql`SET LOCAL pos.sync_apply = 'on'`);
+      const res = await this.apply(tx, e, rows);
+      const effects = { stock: [] as { branchId: string; productId: string }[], customers: new Set<string>() };
+      await this.afterApply(tx, e, rows, effects);
+      await this.finishEffects(tx, effects);
+      if (res.conflicts.length) await this.audit.log(tx, null, 'SYNC_CONFLICT', e.name, undefined, { direction: 'pull', conflicts: res.conflicts.slice(0, 50) });
+      return res;
+    });
+  }
+
+  /** Records what happened to these rows: rejected ones are kept, the rest are dropped from the list. */
+  private keepPush(retry: schema.SyncRetry, name: string, sent: Row[], reply: PushReply) {
+    const done = new Set(sent.map((r) => String(r.id)));
+    const ids = (retry.push?.[name] ?? []).filter((id) => !done.has(id));
+    ids.push(...(reply.conflicts ?? []).map((c) => String(c.id)));
+    retry.push = { ...retry.push, [name]: ids };
+  }
+
+  private keepPull(retry: schema.SyncRetry, name: string, tried: Row[], conflicts: { id: unknown }[]) {
+    const done = new Set(tried.map((r) => String(r.id)));
+    const failed = new Set(conflicts.map((c) => String(c.id)));
+    const rows = (retry.pull?.[name] ?? []).filter((r) => !done.has(String(r.id)));
+    rows.push(...tried.filter((r) => failed.has(String(r.id))));
+    retry.pull = { ...retry.pull, [name]: rows };
+  }
+
+  private async retryRejected(retry: schema.SyncRetry) {
+    if (!waiting(retry) || (retry.at && Date.now() - Date.parse(retry.at) < RETRY_SEC * 1000)) return;
+    for (const e of PULLED) {
+      const rows = retry.pull?.[e.name] ?? [];
+      for (let i = 0; i < rows.length; i += BATCH) {
+        const part = rows.slice(i, i + BATCH);
+        this.keepPull(retry, e.name, part, (await this.applyPulled(e, part)).conflicts);
+      }
+    }
+    for (const e of PUSHED) {
+      const ids = retry.push?.[e.name] ?? [];
+      const t = e.table as unknown as typeof schema.sale;
+      for (let i = 0; i < ids.length; i += BATCH) {
+        const part = ids.slice(i, i + BATCH);
+        const found = (await this.dbs.db.select().from(e.table).where(inArray(t.id, part))) as Row[];
+        const rows = found.map((r) => this.stripTracking(r));
+        const reply = rows.length ? await this.call<PushReply>('POST', 'push', { entity: e.name, rows }) : {};
+        // Ids that no longer exist here are dropped along with the accepted ones.
+        this.keepPush(retry, e.name, part.map((id) => ({ id })), reply);
+      }
+    }
+    retry.at = new Date().toISOString();
+    await this.dbs.db.update(schema.syncState).set({ retry }).where(eq(schema.syncState.id, 'hq'));
+  }
+
   private running = false;
   private online = false;
 
   /** One full round: pull from HQ, then push local changes. */
   async runOnce(): Promise<SyncStatus> {
-    if (!syncConfigured()) return this.status();
+    // An expired or offline licence stops sync. Selling is not affected.
+    if (!syncConfigured() || !(await this.settings.cloudAllowed())) return this.status();
     if (this.running) return this.status();
     this.running = true;
     const st = await this.state();
     const pull = { ...(st.pullCursors ?? {}) } as Record<string, number>;
     const push = { ...(st.pushCursors ?? {}) } as Record<string, number>;
+    const retry: schema.SyncRetry = { ...(st.retry ?? {}) };
     let error: string | null = null;
     try {
+      await this.retryRejected(retry);
       for (const e of PULLED) {
         for (let guard = 0; guard < 10_000; guard++) {
           const page = await this.call<{ rows: Row[]; cursor: number; more: boolean }>('GET', `pull?entity=${e.name}&after=${pull[e.name] ?? 0}`);
-          if (page.rows.length) {
-            await this.dbs.tx(async (tx) => {
-              await tx.execute(sql`SET LOCAL pos.sync_apply = 'on'`);
-              const res = await this.apply(tx, e, page.rows);
-              const effects = { stock: [] as { branchId: string; productId: string }[], customers: new Set<string>() };
-              await this.afterApply(tx, e, page.rows, effects);
-              await this.finishEffects(tx, effects);
-              if (res.conflicts.length) await this.audit.log(tx, null, 'SYNC_CONFLICT', e.name, undefined, { direction: 'pull', conflicts: res.conflicts.slice(0, 50) });
-            });
-          }
+          if (page.rows.length) this.keepPull(retry, e.name, page.rows, (await this.applyPulled(e, page.rows)).conflicts);
           pull[e.name] = page.cursor;
-          await this.dbs.db.update(schema.syncState).set({ pullCursors: pull }).where(eq(schema.syncState.id, 'hq'));
+          await this.dbs.db.update(schema.syncState).set({ pullCursors: pull, retry }).where(eq(schema.syncState.id, 'hq'));
           if (!page.more) break;
         }
       }
@@ -280,13 +378,13 @@ export class SyncService {
           if (!page.rows.length) break;
           const local = await this.node.getLocalBranch();
           const mine = local ? page.rows.filter((r) => this.ownedBy(e, r, local.id)) : page.rows;
-          if (mine.length) await this.call('POST', 'push', { entity: e.name, rows: mine });
+          if (mine.length) this.keepPush(retry, e.name, mine, await this.call<PushReply>('POST', 'push', { entity: e.name, rows: mine }));
           push[e.name] = page.cursor;
-          await this.dbs.db.update(schema.syncState).set({ pushCursors: push }).where(eq(schema.syncState.id, 'hq'));
+          await this.dbs.db.update(schema.syncState).set({ pushCursors: push, retry }).where(eq(schema.syncState.id, 'hq'));
           if (!page.more) break;
         }
       }
-      await this.dbs.db.update(schema.syncState).set({ lastPushAt: new Date(), lastError: null }).where(eq(schema.syncState.id, 'hq'));
+      await this.dbs.db.update(schema.syncState).set({ lastPushAt: new Date(), lastError: waiting(retry) ? `${waiting(retry)} row(s) were not accepted and will be tried again. See the audit log.` : null }).where(eq(schema.syncState.id, 'hq'));
       this.online = true;
     } catch (e) {
       error = (e as Error).message;
@@ -301,7 +399,7 @@ export class SyncService {
 
   async pendingCount() {
     const st = await this.state();
-    let n = 0;
+    let n = Object.values(st.retry?.push ?? {}).reduce((a, ids) => a + ids.length, 0);
     for (const e of PUSHED) {
       const t = e.table as unknown as typeof schema.sale;
       const [{ c }] = await this.dbs.db

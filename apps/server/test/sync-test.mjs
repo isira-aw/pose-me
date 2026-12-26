@@ -4,7 +4,8 @@
  * script starts and stops the branch server itself.
  *   node test/sync-test.mjs
  */
-import { spawn, execSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 
@@ -40,10 +41,26 @@ const O = await login(HQ, 'owner', 'ChangeMe123!');
 const KDY = (await api(HQ, 'GET', '/branches', { token: O })).find((b) => b.code === 'KDY');
 const key = await api(HQ, 'POST', '/sync/nodes', { token: O, body: { branchId: KDY.id } });
 
+// The branch reaches HQ through this relay, so the test can cut the "internet"
+// on any operating system.
+let hqDown = false;
+const links = new Set();
+const relay = net.createServer((client) => {
+  if (hqDown) return client.destroy();
+  const hq = net.connect(4000, '127.0.0.1');
+  for (const s of [client, hq]) {
+    links.add(s);
+    s.on('error', () => {});
+    s.on('close', () => { links.delete(s); client.destroy(); hq.destroy(); });
+  }
+  client.pipe(hq).pipe(client);
+});
+await new Promise((resolve) => relay.listen(4002, '127.0.0.1', resolve));
+
 let branch;
 function startBranch() {
   branch = spawn('node', ['dist/main.js'], {
-    env: { ...process.env, SERVER_MODE: 'branch', BRANCH_CODE: 'KDY', HQ_URL: 'http://localhost:4000', SYNC_KEY: key.syncKey, DATABASE_URL: BRANCH_DB, PORT: '4001', SYNC_INTERVAL_SEC: '2', SYNC_SAFE_LAG_SEC: '1', JWT_SECRET: 'branch-secret-branch-secret-branch-secret' },
+    env: { ...process.env, SERVER_MODE: 'branch', BRANCH_CODE: 'KDY', HQ_URL: 'http://127.0.0.1:4002', SYNC_KEY: key.syncKey, DATABASE_URL: BRANCH_DB, PORT: '4001', SYNC_INTERVAL_SEC: '2', SYNC_SAFE_LAG_SEC: '1', JWT_SECRET: 'branch-secret-branch-secret-branch-secret' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   branch.stdout.on('data', (d) => process.env.DEBUG && process.stdout.write('[branch] ' + d));
@@ -112,6 +129,7 @@ try {
       const s = await api(BR, 'GET', '/catalog/pos-snapshot', { token: C, terminal: TT });
       return s.products.find((p) => p.id === tea.id).sellPrice === 510 && s.promotions.some((p) => p.name === 'Tea week');
     });
+    tea.sellPrice = 510; // later sales must use the new price
   });
   await step('GRN entered at HQ for the branch updates branch stock', async () => {
     const sup = (await api(HQ, 'GET', '/purchasing/suppliers', { token: O })).rows[0];
@@ -130,13 +148,13 @@ try {
 
   console.log('Internet outage');
   await step('branch keeps selling while HQ is down, then catches up', async () => {
-    execSync(`pkill -STOP -f "node dist/main.js$" || true`); // freeze every server...
-    process.kill(branch.pid, 'SIGCONT'); // ...except the branch
+    hqDown = true;
+    for (const s of links) s.destroy();
     const offline = [];
     for (let i = 0; i < 3; i++) offline.push(await sell(1));
     const st = await api(BR, 'GET', '/sync/status', { token: BO });
     assert.ok(st.pendingOutbox > 0);
-    execSync(`pkill -CONT -f "node dist/main.js$" || true`);
+    hqDown = false;
     await waitFor(async () => {
       for (const s of offline) await api(HQ, 'GET', `/sales/${s.id}`, { token: O });
       return true;
@@ -146,6 +164,7 @@ try {
 
   console.log(`\n${passed} sync checks passed`);
 } finally {
-  execSync(`pkill -CONT -f "node dist/main.js" || true`);
   branch.kill();
+  relay.close();
+  for (const s of links) s.destroy();
 }

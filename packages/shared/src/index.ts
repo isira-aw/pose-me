@@ -6,3 +6,7 @@ export * from './receipt';
 export * from './labels';
 export * from './settings';
 export * from './types';
+export * from './returns';
+export * from './sale-queue';
+export * from './price-check';
+export * from './licence';
